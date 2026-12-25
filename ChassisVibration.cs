@@ -921,13 +921,19 @@ internal sealed class ChassisVibration
     readonly List<MergedTurnstilePart> _mergedTurnstiles = new();
     int _countCol, _countSeats, _countTurnstiles, _countEngine, _countDash, _countRails, _countFloors, _countExtMirrors, _countIntMirrors, _countVisors, _countTrim, _countBumpers;
 
-    // Giro de 90° da catraca quando um passageiro paga a passagem
+    // Giro de 90° da catraca quando um passageiro paga/passa na catraca
     float _turnstileSpinAngle;
     float _turnstileSpinTarget;
     float _turnstileSpinVel;
     float _turnstileSpinDir = 1f;
     float _lastTurnstilePaidAt = -10f;
     int _lastCatracaCount = -1;
+    int _lastCatracaTotal = -1;
+    bool _prevAnimarCatracaAtu1;
+    Catraca? _catracaScript;
+    IntPtr _lastCatracaPaxPtr;
+    bool _lastCatracaPaxPassed;
+    bool _loggedTurnstileSpin;
 
     // -------------------- Osciladores físicos (solução analítica exata: 100% estável em qualquer FPS!) --------------------
     struct Spring1D
@@ -1165,6 +1171,12 @@ internal sealed class ChassisVibration
         _turnstileSpinDir = 1f;
         _lastTurnstilePaidAt = -10f;
         _lastCatracaCount = -1;
+        _lastCatracaTotal = -1;
+        _prevAnimarCatracaAtu1 = false;
+        _catracaScript = null;
+        _lastCatracaPaxPtr = IntPtr.Zero;
+        _lastCatracaPaxPassed = false;
+        _loggedTurnstileSpin = false;
         _lastColRotBus = Quaternion.identity;
 
         _steerKickOsc.Reset();
@@ -1203,14 +1215,44 @@ internal sealed class ChassisVibration
         _outActive = false;
     }
 
-    void OnTurnstilePaid(MEPControlesBus bus)
+    void TriggerTurnstileSpin(MEPControlesBus bus, string source, int steps = 1)
     {
         if (!_scannedOnce || _bus == null || _bus.WasCollected || bus.Pointer != _bus.Pointer) return;
+        if (_countTurnstiles <= 0) return;
+
         float now = Time.unscaledTime;
-        if (now - _lastTurnstilePaidAt < 0.12f) return;
+        // Deduplica múltiplos sinais do mesmo passageiro (TocaCatraca + FinalizaPassadaNaCatraca + qtdeCatracados + Catraca)
+        if (steps <= 1 && now - _lastTurnstilePaidAt < 0.35f) return;
+
         _lastTurnstilePaidAt = now;
-        _turnstileSpinTarget += 90f * _turnstileSpinDir;
-        try { _lastCatracaCount = bus.qtdeCatracadosSessao; } catch { }
+        int clamped = Mathf.Clamp(steps, 1, 4);
+        _turnstileSpinTarget += 90f * _turnstileSpinDir * clamped;
+        try
+        {
+            _lastCatracaCount = bus.qtdeCatracadosSessao;
+            _lastCatracaTotal = bus.qtdeCatracadosEsteBusTotal;
+        }
+        catch { }
+
+        if (!_loggedTurnstileSpin)
+        {
+            _loggedTurnstileSpin = true;
+            _log.Msg($"[Conservacao] giro de 90° da catraca acionado ({source}, dir={_turnstileSpinDir:+0;-0})");
+        }
+    }
+
+    void OnTurnstilePaid(MEPControlesBus bus) => TriggerTurnstileSpin(bus, "TocaCatraca");
+
+    void OnPassengerPassedTurnstile(Passageiros pax)
+    {
+        if (!_scannedOnce || _bus == null || _bus.WasCollected) return;
+        try
+        {
+            var paxBus = pax.scriptDoMeuBusaoQueTou;
+            if (paxBus != null && !paxBus.WasCollected && paxBus.Pointer == _bus.Pointer)
+                TriggerTurnstileSpin(_bus, "FinalizaPassadaNaCatraca");
+        }
+        catch { }
     }
 
     void OnBeforeGameBusUpdate(MEPControlesBus bus)
@@ -1568,17 +1610,36 @@ internal sealed class ChassisVibration
         _mergedTurnstiles.Clear();
         _countCol = _countSeats = _countTurnstiles = _countEngine = _countDash = _countRails = _countFloors = _countExtMirrors = _countIntMirrors = _countVisors = _countTrim = _countBumpers = 0;
 
+        var nativeTurnstiles = new HashSet<IntPtr>();
         try
         {
             Vector3 sDir = bus.sentidoRotacaoCatracaATU1;
             _turnstileSpinDir = (sDir.y < -0.01f || (Mathf.Abs(sDir.y) <= 0.01f && sDir.z < -0.01f)) ? -1f : 1f;
             _lastCatracaCount = bus.qtdeCatracadosSessao;
+            _lastCatracaTotal = bus.qtdeCatracadosEsteBusTotal;
+            _prevAnimarCatracaAtu1 = bus.animarCatracaATU1;
+
+            var atu = bus.catracaATU1;
+            if (atu != null)
+            {
+                void CollectSubtree(Transform? t)
+                {
+                    if (t == null || t.WasCollected) return;
+                    nativeTurnstiles.Add(t.Pointer);
+                    for (int c = 0; c < t.childCount; c++) CollectSubtree(t.GetChild(c));
+                }
+                for (int i = 0; i < atu.Length; i++) CollectSubtree(atu[i]);
+            }
         }
         catch
         {
             _turnstileSpinDir = 1f;
             _lastCatracaCount = -1;
+            _lastCatracaTotal = -1;
         }
+
+        try { _catracaScript = raiz.GetComponentInChildren<Catraca>(true); }
+        catch { _catracaScript = null; }
 
         var forbidden = new HashSet<IntPtr>();
         void ForbidAncestors(Transform? t)
@@ -1789,6 +1850,20 @@ internal sealed class ChassisVibration
                 continue;
             }
 
+            // 0d. Catraca / roleta / borboleta (detectada ANTES de IsExcludedName e incluindo catracaATU1 nativa do jogo!)
+            if (low.Contains("catracabase") || low.Contains("catraca_base") || low.Contains("base_catraca") || low.Contains("basecatraca"))
+            {
+                turnstileBaseCandidates.Add((tf, partBusBounds, rawName, zNorm));
+                continue;
+            }
+            if (nativeTurnstiles.Contains(tf.Pointer) ||
+                ((low.Contains("catraca") || low.Contains("roleta") || low.Contains("borboleta") || low.Contains("turnstile")) &&
+                 !low.Contains("luz") && !low.Contains("contador") && !low.Contains("display")))
+            {
+                turnstileCandidates.Add((tf, mf, mesh, partBusBounds, rawName, zNorm));
+                continue;
+            }
+
             if (IsExcludedName(low)) continue;
 
             // 1. Espelhos externos + braços externos
@@ -1817,19 +1892,6 @@ internal sealed class ChassisVibration
             if (isIntMirrorHousing)
             {
                 intMirrorHousings.Add((tf, partBusBounds, rawName, zNorm));
-                continue;
-            }
-
-            // 3. Catraca / roleta / borboleta (separa base fixa da borboleta para a base acompanhar o piso sem girar!)
-            if (low.Contains("catracabase") || low.Contains("catraca_base") || low.Contains("base_catraca") || low.Contains("basecatraca"))
-            {
-                turnstileBaseCandidates.Add((tf, partBusBounds, rawName, zNorm));
-                continue;
-            }
-            if ((low.Contains("catraca") || low.Contains("roleta") || low.Contains("borboleta")) &&
-                !low.Contains("luz") && !low.Contains("contador") && !low.Contains("display"))
-            {
-                turnstileCandidates.Add((tf, mf, mesh, partBusBounds, rawName, zNorm));
                 continue;
             }
 
@@ -3701,28 +3763,75 @@ internal sealed class ChassisVibration
         _seatBackFrontOsc.Step(_longPitchOsc.Pos * 0.55f, seatFImp, seatOmega, seatZeta, dt, 3.2f);
         _seatBackRearOsc.Step(_longPitchOsc.Pos * 0.55f, seatRImp, seatOmega * 0.94f, seatZeta, dt, 3.2f);
 
-        // Backup: detecta pagamento caso qtdeCatracadosSessao avance sem passar por TocaCatraca (ou vice-versa)
-        if (_lastCatracaCount >= 0)
+        // Detecção redundante de passagem na catraca (contadores + flag nativa ATU1 + script Catraca.passageiroNaCatraca)
+        if (_countTurnstiles > 0)
         {
-            int curCat = bus.qtdeCatracadosSessao;
-            if (curCat > _lastCatracaCount)
+            if (_lastCatracaCount >= 0)
             {
-                int diffCat = Mathf.Min(curCat - _lastCatracaCount, 4);
-                _turnstileSpinTarget += 90f * _turnstileSpinDir * diffCat;
-                _lastCatracaCount = curCat;
-                _lastTurnstilePaidAt = Time.unscaledTime;
+                int curCat = bus.qtdeCatracadosSessao;
+                if (curCat > _lastCatracaCount)
+                {
+                    int diffCat = curCat - _lastCatracaCount;
+                    _lastCatracaCount = curCat;
+                    TriggerTurnstileSpin(bus, "qtdeCatracadosSessao", diffCat);
+                }
+                else if (curCat < _lastCatracaCount)
+                {
+                    _lastCatracaCount = curCat;
+                }
             }
-            else if (curCat < _lastCatracaCount)
+
+            if (_lastCatracaTotal >= 0)
             {
-                _lastCatracaCount = curCat;
+                int curTot = bus.qtdeCatracadosEsteBusTotal;
+                if (curTot > _lastCatracaTotal)
+                {
+                    int diffTot = curTot - _lastCatracaTotal;
+                    _lastCatracaTotal = curTot;
+                    TriggerTurnstileSpin(bus, "qtdeCatracadosEsteBusTotal", diffTot);
+                }
+                else if (curTot < _lastCatracaTotal)
+                {
+                    _lastCatracaTotal = curTot;
+                }
+            }
+
+            bool animAtu1 = bus.animarCatracaATU1;
+            if (animAtu1 && !_prevAnimarCatracaAtu1)
+            {
+                TriggerTurnstileSpin(bus, "animarCatracaATU1");
+                try { bus.animarCatracaATU1 = false; } catch { }
+            }
+            _prevAnimarCatracaAtu1 = animAtu1;
+
+            if (_catracaScript != null && !_catracaScript.WasCollected)
+            {
+                try
+                {
+                    var pax = _catracaScript.passageiroNaCatraca;
+                    IntPtr ptr = (pax != null && !pax.WasCollected) ? pax.Pointer : IntPtr.Zero;
+                    if (ptr != _lastCatracaPaxPtr)
+                    {
+                        if (_lastCatracaPaxPtr != IntPtr.Zero && !_lastCatracaPaxPassed)
+                            TriggerTurnstileSpin(bus, "Catraca.exit");
+                        _lastCatracaPaxPtr = ptr;
+                        _lastCatracaPaxPassed = ptr != IntPtr.Zero && pax!.jaPassouNaCatraca;
+                    }
+                    else if (ptr != IntPtr.Zero && !_lastCatracaPaxPassed && pax!.jaPassouNaCatraca)
+                    {
+                        _lastCatracaPaxPassed = true;
+                        TriggerTurnstileSpin(bus, "Catraca.jaPassou");
+                    }
+                }
+                catch { }
             }
         }
 
-        // Física analítica exata de giro de 90° da catraca com travinha mecânica (estável em qualquer FPS!)
+        // Física analítica exata de giro de 90° da catraca (~0.48s com travinha mecânica firme, estável em qualquer FPS!)
         if (Mathf.Abs(_turnstileSpinTarget - _turnstileSpinAngle) > 0.02f || Mathf.Abs(_turnstileSpinVel) > 0.05f)
         {
-            const float spinOmega = 14.5f;
-            const float spinZeta = 0.62f;
+            const float spinOmega = 8.2f;
+            const float spinZeta = 0.64f;
             float wd = spinOmega * Mathf.Sqrt(1f - spinZeta * spinZeta);
             float a = spinZeta * spinOmega;
             float x0 = _turnstileSpinAngle - _turnstileSpinTarget;
@@ -3897,7 +4006,9 @@ internal sealed class ChassisVibration
         float turnPitchDeg = intOn ? Mathf.Clamp(_turnstileFwdOsc.Pos * 0.78f * loose * g + turnIdleFwdDeg, -2.0f, 2.0f) : 0f;
         Quaternion turnstileRotBus = Quaternion.Euler(turnPitchDeg, _turnstileSpinAngle, turnRollDeg);
 
-        bool turnstileSpinning = Mathf.Abs(_turnstileSpinTarget - _turnstileSpinAngle) > 0.02f || Mathf.Abs(_turnstileSpinVel) > 0.05f;
+        bool turnstileSpinning = Mathf.Abs(_turnstileSpinTarget - _turnstileSpinAngle) > 0.02f ||
+                                 Mathf.Abs(_turnstileSpinVel) > 0.05f ||
+                                 Mathf.Abs(_turnstileSpinAngle) > 0.05f;
         bool hasFloorBend = flexOn && Mathf.Abs(bendAmpMeters) > 0.00025f;
         for (int i = 0; i < _mergedTurnstiles.Count; i++)
         {
@@ -4397,6 +4508,15 @@ internal sealed class ChassisVibration
         static void Postfix(MEPControlesBus __instance)
         {
             if (__instance != null) _active?.OnTurnstilePaid(__instance);
+        }
+    }
+
+    [HarmonyPatch(typeof(Passageiros), nameof(Passageiros.FinalizaPassadaNaCatraca))]
+    static class PatchFinalizaPassadaNaCatraca
+    {
+        static void Postfix(Passageiros __instance)
+        {
+            if (__instance != null) _active?.OnPassengerPassedTurnstile(__instance);
         }
     }
 
