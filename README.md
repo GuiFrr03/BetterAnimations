@@ -39,13 +39,14 @@ Mod para **Proton Bus Simulator (PBSU)** via **MelonLoader** que adiciona físic
 ## Requisitos
 
 - **Proton Bus Simulator (PBSU)** com **MelonLoader** (`net6`)
-- [`PBSLoaderCommonUtils`](https://github.com/GuiFrr03/pbsu-loader) **v2.2+** (obrigatório)
+- [`PBSLoaderCommonUtils`](https://github.com/Sebola3461/pbsu-loader) **v2.2+** (obrigatório)
 - `PBSLoaderCommonInterface` (opcional, recomendado para o painel de configurações no menu lateral esquerdo via tecla `'`)
 
 ## Instalação
 
-1. Copie `BetterAnimations.dll` para a pasta `Mods/` do seu Proton Bus Simulator.
-2. Abra o jogo e configure pelo menu lateral esquerdo (tecla `'`) em **Mods → BetterAnimations**.
+1. Baixe a versão mais recente de `BetterAnimations.dll` em [**Releases**](https://github.com/GuiFrr03/BetterAnimations/releases/latest).
+2. Copie `BetterAnimations.dll` para a pasta `Mods/` do seu Proton Bus Simulator.
+3. Abra o jogo e configure pelo menu lateral esquerdo (tecla `'`) em **Mods → BetterAnimations**.
 
 ## Compilação
 
