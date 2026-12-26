@@ -930,6 +930,7 @@ internal sealed class ChassisVibration
     float _turnstileRampElapsed;
     bool _turnstileRampActive;
     readonly List<float> _pendingTurnstileSpins = new();
+    float _fallbackCatracaSpinAt = -1f;
     float _turnstileSpinDir = -1f;
     float _lastTurnstilePaidAt = -10f;
     int _lastCatracaCount = -1;
@@ -1177,6 +1178,7 @@ internal sealed class ChassisVibration
         _turnstileRampStart = _turnstileRampEnd = _turnstileRampElapsed = 0f;
         _turnstileRampActive = false;
         _pendingTurnstileSpins.Clear();
+        _fallbackCatracaSpinAt = -1f;
         _turnstileSpinDir = -1f;
         _lastTurnstilePaidAt = -10f;
         _lastCatracaCount = -1;
@@ -1235,6 +1237,7 @@ internal sealed class ChassisVibration
         if (steps <= 1 && now - _lastTurnstilePaidAt < 0.45f) return;
 
         _lastTurnstilePaidAt = now;
+        _fallbackCatracaSpinAt = -1f; // Sinal exato chegou: cancela o timer reserva!
         int clamped = Mathf.Clamp(steps, 1, 4);
         for (int k = 0; k < clamped; k++)
             _pendingTurnstileSpins.Add(now + delaySeconds + k * 0.95f);
@@ -1253,8 +1256,23 @@ internal sealed class ChassisVibration
         }
     }
 
-    // TocaCatraca dispara exatamente quando o passageiro começa a andar após o pagamento (State 2 -> 0.16s até encostar na haste)
-    void OnTurnstilePaid(MEPControlesBus bus) => ScheduleTurnstileSpin(bus, "TocaCatraca", 0.16f);
+    // No PBSU (Passageiros.FinalizaPassadaNaCatraca State 2), o jogo chama MEPControlesBus.TocaSom(bus.ASsomCatraca)
+    // no EXATO frame em que libera o passageiro para voltar a andar (podeAndarAgora = true)!
+    void OnBusSoundPlayed(MEPControlesBus bus, AudioSource src)
+    {
+        if (!_scannedOnce || _bus == null || _bus.WasCollected || bus.Pointer != _bus.Pointer) return;
+        if (_countTurnstiles <= 0) return;
+        try
+        {
+            var catAudio = bus.ASsomCatraca;
+            if (catAudio != null && !catAudio.WasCollected && src.Pointer == catAudio.Pointer)
+                ScheduleTurnstileSpin(bus, "TocaSom(ASsomCatraca)", 0.14f);
+        }
+        catch { }
+    }
+
+    // TocaCatraca dispara exatamente quando o passageiro começa a andar após o pagamento (State 2 -> 0.14s até encostar na haste)
+    void OnTurnstilePaid(MEPControlesBus bus) => ScheduleTurnstileSpin(bus, "TocaCatraca", 0.14f);
 
     void OnBeforeGameBusUpdate(MEPControlesBus bus)
     {
@@ -1638,7 +1656,14 @@ internal sealed class ChassisVibration
             _lastCatracaTotal = -1;
         }
 
-        try { _catracaScript = raiz.GetComponentInChildren<Catraca>(true); }
+        try
+        {
+            _catracaScript = null;
+            if (bus.posCatraca != null && !bus.posCatraca.WasCollected)
+                _catracaScript = bus.posCatraca.GetComponent<Catraca>() ?? bus.posCatraca.GetComponentInChildren<Catraca>(true);
+            if (_catracaScript == null)
+                _catracaScript = raiz.GetComponentInChildren<Catraca>(true);
+        }
         catch { _catracaScript = null; }
 
         var forbidden = new HashSet<IntPtr>();
@@ -3785,16 +3810,15 @@ internal sealed class ChassisVibration
         // Detecção exata de quando o passageiro VOLTA A ANDAR através da catraca:
         // No PBSU (Passageiros.FinalizaPassadaNaCatraca):
         //   1) Passageiro para (podeAndarAgora=false), toca validador e aguarda Random.Range(0.3f, 3.0f)s parado.
-        //   2) Ao liberar, podeAndarAgora volta para TRUE, toca ASsomCatraca e podeAnimarCatracaATU1 fica TRUE!
-        //   3) ~0.16s depois o passageiro encosta na barra e empurra 90° em ~0.82s acompanhando o passo!
+        //   2) Ao liberar, podeAndarAgora volta para TRUE, chama TocaSom(ASsomCatraca) e liga podeAnimarCatracaATU1!
+        //   3) ~0.14s depois o passageiro encosta na barra e empurra 90° em ~0.82s acompanhando o passo!
         if (_countTurnstiles > 0)
         {
-            bool hasCatracaMonitor = _catracaScript != null && !_catracaScript.WasCollected;
-            if (hasCatracaMonitor)
+            if (_catracaScript != null && !_catracaScript.WasCollected)
             {
                 try
                 {
-                    var pax = _catracaScript!.passageiroNaCatraca;
+                    var pax = _catracaScript.passageiroNaCatraca;
                     IntPtr ptr = (pax != null && !pax.WasCollected) ? pax.Pointer : IntPtr.Zero;
                     bool walkingNow = false;
                     if (ptr != IntPtr.Zero)
@@ -3815,7 +3839,7 @@ internal sealed class ChassisVibration
                         if (!_lastCatracaPaxWalking && walkingNow)
                         {
                             _lastCatracaPaxSpun = true;
-                            ScheduleTurnstileSpin(bus, "Catraca.podeAndarAgora", 0.16f);
+                            ScheduleTurnstileSpin(bus, "Catraca.podeAndarAgora", 0.14f);
                         }
                         _lastCatracaPaxWalking = walkingNow;
                     }
@@ -3823,51 +3847,55 @@ internal sealed class ChassisVibration
                 catch { }
             }
 
-            // Flag nativa do State 2 (podeAnimarCatracaATU1 vira true exatamente junto com TocaCatraca e podeAndarAgora=true)
+            // Flag nativa do State 2 (podeAnimarCatracaATU1 vira true exatamente junto com TocaSom(ASsomCatraca) e podeAndarAgora=true)
             bool podeAnimAtu1 = bus.podeAnimarCatracaATU1;
             if (podeAnimAtu1 && !_prevPodeAnimarCatracaAtu1)
             {
-                ScheduleTurnstileSpin(bus, "podeAnimarCatracaATU1", 0.16f);
+                ScheduleTurnstileSpin(bus, "podeAnimarCatracaATU1", 0.14f);
                 try { bus.podeAnimarCatracaATU1 = false; } catch { }
             }
             _prevPodeAnimarCatracaAtu1 = podeAnimAtu1;
 
-            // Fallback apenas para ônibus sem script Catraca: espera ~1.65s (média do Random.Range(0.3f, 3.0f) do jogo!)
-            if (!hasCatracaMonitor)
+            // Rede de segurança (para mods sem som de catraca e sem script Catraca funcional):
+            // se o contador subir, arma um timer reserva de 1.8s; se TocaSom(ASsomCatraca) ou podeAndarAgora disparar antes, ele é cancelado!
+            float nowUnscaled = Time.unscaledTime;
+            if (_lastCatracaCount >= 0)
             {
-                if (_lastCatracaCount >= 0)
+                int curCat = bus.qtdeCatracadosSessao;
+                if (curCat > _lastCatracaCount)
                 {
-                    int curCat = bus.qtdeCatracadosSessao;
-                    if (curCat > _lastCatracaCount)
-                    {
-                        int diffCat = curCat - _lastCatracaCount;
-                        _lastCatracaCount = curCat;
-                        ScheduleTurnstileSpin(bus, "qtdeCatracadosSessao", 1.65f, diffCat);
-                    }
-                    else if (curCat < _lastCatracaCount)
-                    {
-                        _lastCatracaCount = curCat;
-                    }
+                    _lastCatracaCount = curCat;
+                    if (nowUnscaled - _lastTurnstilePaidAt > 0.45f)
+                        _fallbackCatracaSpinAt = nowUnscaled + 1.80f;
                 }
-
-                if (_lastCatracaTotal >= 0)
+                else if (curCat < _lastCatracaCount)
                 {
-                    int curTot = bus.qtdeCatracadosEsteBusTotal;
-                    if (curTot > _lastCatracaTotal)
-                    {
-                        int diffTot = curTot - _lastCatracaTotal;
-                        _lastCatracaTotal = curTot;
-                        ScheduleTurnstileSpin(bus, "qtdeCatracadosEsteBusTotal", 1.65f, diffTot);
-                    }
-                    else if (curTot < _lastCatracaTotal)
-                    {
-                        _lastCatracaTotal = curTot;
-                    }
+                    _lastCatracaCount = curCat;
                 }
             }
 
-            // Dispara giros agendados assim que o atraso de contato (0.16s) vence
-            float nowUnscaled = Time.unscaledTime;
+            if (_lastCatracaTotal >= 0)
+            {
+                int curTot = bus.qtdeCatracadosEsteBusTotal;
+                if (curTot > _lastCatracaTotal)
+                {
+                    _lastCatracaTotal = curTot;
+                    if (nowUnscaled - _lastTurnstilePaidAt > 0.45f && _fallbackCatracaSpinAt < 0f)
+                        _fallbackCatracaSpinAt = nowUnscaled + 1.80f;
+                }
+                else if (curTot < _lastCatracaTotal)
+                {
+                    _lastCatracaTotal = curTot;
+                }
+            }
+
+            if (_fallbackCatracaSpinAt > 0f && nowUnscaled >= _fallbackCatracaSpinAt)
+            {
+                _fallbackCatracaSpinAt = -1f;
+                ScheduleTurnstileSpin(bus, "qtdeCatracadosFallback", 0f);
+            }
+
+            // Dispara giros agendados assim que o atraso de contato (0.14s) vence
             for (int i = _pendingTurnstileSpins.Count - 1; i >= 0; i--)
             {
                 if (nowUnscaled >= _pendingTurnstileSpins[i])
@@ -4579,6 +4607,15 @@ internal sealed class ChassisVibration
         static void Postfix(MEPControlesBus __instance)
         {
             if (__instance != null) _active?.OnTurnstilePaid(__instance);
+        }
+    }
+
+    [HarmonyPatch(typeof(MEPControlesBus), nameof(MEPControlesBus.TocaSom))]
+    static class PatchTocaSom
+    {
+        static void Postfix(MEPControlesBus __instance, AudioSource somPraTocar)
+        {
+            if (__instance != null && somPraTocar != null) _active?.OnBusSoundPlayed(__instance, somPraTocar);
         }
     }
 
